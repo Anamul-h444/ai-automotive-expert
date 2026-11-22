@@ -1,0 +1,13 @@
+{
+  "name": "ai-automotive-expert",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI-powered automotive manual and troubleshooting assistant",
+  "scripts": {
+    "dev": "concurrently \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "dev:backend": "npm --prefix backend run dev",
+    "install:all": "npm install && npm --prefix frontend install && npm --prefix backend install"
+  },
+  "devDependencies": {"concurrently": "^9.1.2"}
+}
