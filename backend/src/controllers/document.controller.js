@@ -3,6 +3,7 @@ import { open, access } from "node:fs/promises";
 import path from "node:path";
 import Vehicle from "../models/Vehicle.js";
 import VehicleDocument, { DOCUMENT_TYPES } from "../models/Document.js";
+import DocumentPage from "../models/DocumentPage.js";
 import {
   cleanupStagedFile,
   finalizeStagedDeletion,
@@ -12,6 +13,7 @@ import {
   restoreStagedDeletion,
   stageStoredFileForDeletion,
 } from "../services/documentStorage.js";
+import { getDocumentPages, getProcessingStatus, startDocumentProcessing } from "../services/documentProcessing.service.js";
 
 const vehicleFields = "name manufacturer model variant year";
 const isValidId = (id) => mongoose.isValidObjectId(id);
@@ -160,8 +162,19 @@ export async function updateDocument(req, res, next) {
       update.vehicleModel = vehicle.model;
     }
     if (!Object.keys(update).length) return res.status(400).json({ success: false, message: "পরিবর্তনের তথ্য দিন।" });
-    const document = await VehicleDocument.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true }).populate("vehicleId", vehicleFields);
-    if (!document) return res.status(404).json({ success: false, message: "Document পাওয়া যায়নি।" });
+    const document = await VehicleDocument.findOneAndUpdate(
+      { _id: req.params.id, processingStatus: { $ne: "PROCESSING" } },
+      update,
+      { new: true, runValidators: true },
+    ).populate("vehicleId", vehicleFields);
+    if (!document) {
+      const exists = await VehicleDocument.exists({ _id: req.params.id });
+      if (!exists) return res.status(404).json({ success: false, message: "Document পাওয়া যায়নি।" });
+      return res.status(409).json({ success: false, message: "Processing চলাকালে document metadata পরিবর্তন করা যাবে না।" });
+    }
+    if (update.vehicleId) {
+      await DocumentPage.updateMany({ documentId: document._id }, { $set: { vehicleId: update.vehicleId } });
+    }
     res.json({ success: true, message: "Document metadata আপডেট হয়েছে।", data: document });
   } catch (error) { next(error); }
 }
@@ -173,17 +186,50 @@ export async function deleteDocument(req, res, next) {
     const existing = await VehicleDocument.findById(req.params.id).lean();
     if (!existing) return res.status(404).json({ success: false, message: "Document পাওয়া যায়নি।" });
     staged = existing.storageProvider === "local" ? await stageStoredFileForDeletion(existing.storedFileName) : null;
-    const deleted = await VehicleDocument.findByIdAndDelete(req.params.id);
+    const deleted = await VehicleDocument.findOneAndDelete({ _id: req.params.id, processingStatus: { $ne: "PROCESSING" } });
     if (!deleted) {
       await restoreStagedDeletion(staged);
-      return res.status(404).json({ success: false, message: "Document পাওয়া যায়নি।" });
+      const exists = await VehicleDocument.exists({ _id: req.params.id });
+      if (!exists) return res.status(404).json({ success: false, message: "Document পাওয়া যায়নি।" });
+      return res.status(409).json({ success: false, message: "Processing চলাকালে document মুছে ফেলা যাবে না।" });
     }
+    await DocumentPage.deleteMany({ documentId: req.params.id }).catch((error) => console.error("Document page cleanup pending:", error.message));
     await finalizeStagedDeletion(staged).catch((error) => console.error("Deleted document file cleanup pending:", error.message));
     res.json({ success: true, message: "Document ও private PDF মুছে ফেলা হয়েছে।" });
   } catch (error) {
     await restoreStagedDeletion(staged).catch((restoreError) => console.error("Document restore failed:", restoreError.message));
     next(error);
   }
+}
+
+export async function processDocument(req, res, next) {
+  try {
+    const result = await startDocumentProcessing(req.params.id);
+    if (result.error) return res.status(result.error.statusCode).json({ success: false, message: result.error.message });
+    res.status(202).json({ success: true, message: "Document processing শুরু হয়েছে।", data: result.document });
+  } catch (error) { next(error); }
+}
+
+export async function getDocumentProcessing(req, res, next) {
+  if (!validateDocumentId(req.params.id, res)) return;
+  try {
+    const document = await getProcessingStatus(req.params.id);
+    if (!document) return res.status(404).json({ success: false, message: "Document পাওয়া যায়নি।" });
+    res.json({ success: true, data: document });
+  } catch (error) { next(error); }
+}
+
+export async function listDocumentPages(req, res, next) {
+  if (!validateDocumentId(req.params.id, res)) return;
+  try {
+    const document = await VehicleDocument.exists({ _id: req.params.id });
+    if (!document) return res.status(404).json({ success: false, message: "Document পাওয়া যায়নি।" });
+    const page = Math.max(Number.parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 20, 1), 100);
+    const skip = (page - 1) * limit;
+    const result = await getDocumentPages(req.params.id, { skip, limit });
+    res.json({ success: true, data: result.pages, meta: { total: result.total, page, limit, pages: Math.ceil(result.total / limit) } });
+  } catch (error) { next(error); }
 }
 
 

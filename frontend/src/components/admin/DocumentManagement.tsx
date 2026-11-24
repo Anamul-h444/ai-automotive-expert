@@ -11,8 +11,18 @@ type DocumentItem = {
   _id: string; vehicleId: VehicleRef | string | null; title: string; manufacturer: string; vehicleModel: string;
   documentType: DocumentType; version: string; description: string; originalFileName: string;
   mimeType: "application/pdf"; fileSize: number; pageCount?: number | null;
+  processingStatus?: "PENDING" | "PROCESSING" | "COMPLETED" | "FAILED";
+  processingStartedAt?: string | null; processingCompletedAt?: string | null;
+  totalPages?: number; processedPages?: number; failedPages?: number;
+  progressPercentage?: number; processingError?: string;
   storageProvider: "local"; uploadedAt: string; updatedAt: string;
 };
+type DocumentPageItem = {
+  _id: string; pageNumber: number; extractedText: string;
+  extractionMethod?: "PDF_TEXT" | "OCR"; processingStatus: "PENDING" | "PROCESSING" | "COMPLETED" | "FAILED";
+  ocrConfidence?: number | null; errorMessage?: string;
+};
+type PageResult = { pages: DocumentPageItem[]; page: number; pagesTotal: number; total: number };
 type DocumentForm = { title: string; vehicleId: string; documentType: DocumentType; version: string; description: string };
 const blankForm: DocumentForm = { title: "", vehicleId: "", documentType: "Owner's Manual", version: "1.0", description: "" };
 
@@ -64,14 +74,18 @@ export default function DocumentManagement() {
   const [editing, setEditing] = useState<DocumentItem | null>(null);
   const [editForm, setEditForm] = useState<DocumentForm>(blankForm);
   const [preview, setPreview] = useState<DocumentItem | null>(null);
+  const [processingIds, setProcessingIds] = useState<Set<string>>(new Set());
+  const [pagePreviewId, setPagePreviewId] = useState("");
+  const [pageResults, setPageResults] = useState<Record<string, PageResult & { loading?: boolean; error?: string }>>({});
 
   const loadVehicles = useCallback(async () => {
     try { setVehicles(await readResponse<Vehicle[]>(await fetch(`${apiBase}/api/vehicles`, { cache: "no-store" }))); }
     catch (err) { setError(err instanceof Error ? err.message : "গাড়ির তালিকা লোড করা যায়নি।"); }
   }, []);
 
-  const loadDocuments = useCallback(async () => {
-    setLoading(true); setError("");
+  const loadDocuments = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true);
+    setError("");
     try {
       const params = new URLSearchParams();
       if (search.trim()) params.set("q", search.trim());
@@ -80,11 +94,16 @@ export default function DocumentManagement() {
       const payload = await readResponse<DocumentItem[] | { data: DocumentItem[] }>(await fetch(`${apiBase}/api/documents?${params.toString()}`, { cache: "no-store" }));
       setDocuments(Array.isArray(payload) ? payload : payload.data);
     } catch (err) { setError(err instanceof Error ? err.message : "Document তালিকা লোড করা যায়নি।"); }
-    finally { setLoading(false); }
+    finally { if (!quiet) setLoading(false); }
   }, [search, vehicleFilter, typeFilter]);
 
   useEffect(() => { void loadVehicles(); }, [loadVehicles]);
   useEffect(() => { const timer = window.setTimeout(() => void loadDocuments(), 250); return () => window.clearTimeout(timer); }, [loadDocuments]);
+  useEffect(() => {
+    if (!documents.some((document) => document.processingStatus === "PROCESSING")) return;
+    const timer = window.setInterval(() => void loadDocuments(true), 1800);
+    return () => window.clearInterval(timer);
+  }, [documents, loadDocuments]);
 
   const vehicleNames = useMemo(() => new Map(vehicles.map((vehicle) => [vehicle._id, vehicle.name])), [vehicles]);
 
@@ -130,6 +149,45 @@ export default function DocumentManagement() {
     } catch (err) { setError(err instanceof Error ? err.message : "Document মুছে ফেলা যায়নি।"); }
   }
 
+  async function processDocument(document: DocumentItem, reprocess = false) {
+    setError(""); setNotice("");
+    setProcessingIds((current) => new Set(current).add(document._id));
+    try {
+      await readResponse<DocumentItem>(await fetch(`${apiBase}/api/documents/${document._id}/${reprocess ? "reprocess" : "process"}`, { method: "POST" }));
+      setNotice(reprocess ? "ব্যর্থ page-গুলো আবার process হচ্ছে।" : "Document processing শুরু হয়েছে।");
+      await loadDocuments(true);
+    } catch (err) { setError(err instanceof Error ? err.message : "Document process করা যায়নি।"); }
+    finally { setProcessingIds((current) => { const next = new Set(current); next.delete(document._id); return next; }); }
+  }
+
+  async function loadPageResult(document: DocumentItem, page: number) {
+    setPageResults((current) => ({ ...current, [document._id]: { ...(current[document._id] || { pages: [], page: 1, pagesTotal: 0, total: 0 }), loading: true, error: "" } }));
+    try {
+      const response = await fetch(`${apiBase}/api/documents/${document._id}/pages?page=${page}&limit=10`, { cache: "no-store" });
+      const payload = await response.json().catch(() => null) as { success?: boolean; message?: string; data?: DocumentPageItem[]; meta?: { total?: number; pages?: number; page?: number } } | null;
+      if (!response.ok || !payload?.success) throw new Error(payload?.message || "Page text লোড করা যায়নি।");
+      setPageResults((current) => ({
+        ...current,
+        [document._id]: {
+          pages: payload.data || [],
+          page: payload?.meta?.page || page,
+          pagesTotal: payload?.meta?.pages || 0,
+          total: payload?.meta?.total || 0,
+          loading: false,
+          error: "",
+        },
+      }));
+    } catch (err) {
+      setPageResults((current) => ({ ...current, [document._id]: { ...(current[document._id] || { pages: [], page: 1, pagesTotal: 0, total: 0 }), loading: false, error: err instanceof Error ? err.message : "Page text লোড করা যায়নি।" } }));
+    }
+  }
+
+  function togglePagePreview(document: DocumentItem) {
+    if (pagePreviewId === document._id) { setPagePreviewId(""); return; }
+    setPagePreviewId(document._id);
+    if (!pageResults[document._id]?.pages.length) void loadPageResult(document, 1);
+  }
+
   return (
     <section className="document-page">
       <div className="management-heading document-heading"><div><span className="section-eyebrow">KNOWLEDGE LIBRARY</span><h1>Document <span>Management</span></h1><p>গাড়ির ম্যানুয়াল ও PDF নথি যোগ করুন এবং পরিচালনা করুন।</p></div><button className="primary-button add-button" type="button" onClick={() => { setUploadOpen(true); setError(""); setNotice(""); }}><span aria-hidden="true">＋</span> PDF আপলোড</button></div>
@@ -150,7 +208,26 @@ export default function DocumentManagement() {
           <p className="document-file-name" title={document.originalFileName}>{document.originalFileName}</p>
           <div className="document-meta"><span>v{document.version}</span><span>{formatFileSize(document.fileSize)}</span><span>{formatDate(document.uploadedAt)}</span></div>
           {document.description && <p className="document-description">{document.description}</p>}
-          <div className="document-actions"><button className="secondary-button" type="button" onClick={() => setPreview(document)}>Preview</button><button className="secondary-button" type="button" onClick={() => openEdit(document)}>Edit</button><button className="danger-button" type="button" onClick={() => void deleteDocument(document)}>Delete</button></div>
+          <div className="processing-summary">
+            <div className="processing-status-line"><strong>Processing</strong><span className={`processing-badge status-${(document.processingStatus || "PENDING").toLowerCase()}`}>{document.processingStatus || "PENDING"}</span></div>
+            <progress max="100" value={document.progressPercentage || 0} aria-label={`${document.title} processing progress`} />
+            <div className="processing-counts"><span>{document.totalPages || document.pageCount || 0} pages</span><span>{document.processedPages || 0} processed</span><span>{document.failedPages || 0} failed</span><span>{document.progressPercentage || 0}%</span></div>
+            {document.processingError && <p className="processing-error">{document.processingError}</p>}
+          </div>
+          <div className="document-actions"><button className="secondary-button" type="button" onClick={() => setPreview(document)}>PDF</button><button className="secondary-button" type="button" onClick={() => openEdit(document)}>Edit</button><button className="secondary-button" type="button" onClick={() => togglePagePreview(document)}>Extracted text</button><button className="danger-button" type="button" onClick={() => void deleteDocument(document)}>Delete</button></div>
+          <div className="document-process-actions"><button className="primary-button" type="button" disabled={document.processingStatus === "PROCESSING" || document.processingStatus === "COMPLETED" || processingIds.has(document._id)} onClick={() => void processDocument(document)}>{processingIds.has(document._id) || document.processingStatus === "PROCESSING" ? "Processing…" : "Process"}</button><button className="secondary-button" type="button" disabled={document.processingStatus === "PROCESSING" || processingIds.has(document._id) || document.processingStatus !== "FAILED"} onClick={() => void processDocument(document, true)}>Reprocess failed</button></div>
+          {pagePreviewId === document._id && <div className="extracted-pages" aria-live="polite">
+            <div className="extracted-pages-heading"><strong>Extracted Text Preview</strong><span>{pageResults[document._id]?.total || 0} pages</span></div>
+            {pageResults[document._id]?.error && <div className="processing-error" role="alert">{pageResults[document._id].error}</div>}
+            {pageResults[document._id]?.loading && <p className="page-loading">Page text লোড হচ্ছে…</p>}
+            {!pageResults[document._id]?.loading && pageResults[document._id]?.pages.length === 0 && <p className="page-loading">এখনো extracted page নেই। Process শুরু করুন।</p>}
+            {pageResults[document._id]?.pages.map((page) => <section className="extracted-page" key={page._id}>
+              <div className="extracted-page-heading"><strong>Page {page.pageNumber}</strong><span>{page.extractionMethod || page.processingStatus}</span>{page.ocrConfidence !== null && page.ocrConfidence !== undefined && <span>OCR {page.ocrConfidence}%</span>}</div>
+              {page.errorMessage && <p className="processing-error">{page.errorMessage}</p>}
+              <pre>{page.extractedText || (page.processingStatus === "COMPLETED" ? "(No text found on this page.)" : "Text is not available yet.")}</pre>
+            </section>)}
+            {(pageResults[document._id]?.pagesTotal || 0) > 1 && <div className="page-pagination"><button type="button" className="secondary-button" disabled={pageResults[document._id].page <= 1 || pageResults[document._id].loading} onClick={() => void loadPageResult(document, pageResults[document._id].page - 1)}>Previous</button><span>Page {pageResults[document._id].page} of {pageResults[document._id].pagesTotal}</span><button type="button" className="secondary-button" disabled={pageResults[document._id].page >= pageResults[document._id].pagesTotal || pageResults[document._id].loading} onClick={() => void loadPageResult(document, pageResults[document._id].page + 1)}>Next</button></div>}
+          </div>}
         </article>)}</div>}
 
       {uploadOpen && <div className="dialog-backdrop" role="presentation"><section className="document-dialog" role="dialog" aria-modal="true" aria-labelledby="upload-title"><div className="form-heading"><div><h2 id="upload-title">PDF document যোগ করুন</h2><p>PDF ফাইল সর্বোচ্চ 50 MB হতে পারবে।</p></div><button className="icon-button" type="button" onClick={() => !uploading && setUploadOpen(false)} aria-label="বন্ধ করুন">×</button></div>
