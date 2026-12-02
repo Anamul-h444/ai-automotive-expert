@@ -1,13 +1,14 @@
 {
   "name": "ai-automotive-expert",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "AI-powered automotive manual and troubleshooting assistant",
+  "description": "AI-powered automotive manual and troubleshooting assistant (Next.js full-stack)",
   "scripts": {
-    "dev": "concurrently \"npm run dev:backend\" \"npm run dev:frontend\"",
-    "dev:frontend": "npm --prefix frontend run dev",
-    "dev:backend": "npm --prefix backend run dev",
-    "install:all": "npm install && npm --prefix frontend install && npm --prefix backend install"
-  },
-  "devDependencies": {"concurrently": "^9.1.2"}
+    "dev": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build",
+    "start": "npm --prefix frontend run start",
+    "test": "npm --prefix frontend test",
+    "lint": "npm --prefix frontend run lint",
+    "install:all": "npm --prefix frontend install"
+  }
 }

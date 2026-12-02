@@ -1,87 +1,112 @@
 # AI Automotive Expert
 
-An AI assistant that answers vehicle maintenance and troubleshooting questions using your vehicle manuals and parts catalogues as its primary knowledge source.
+AI assistant that answers vehicle maintenance and troubleshooting questions **from your own vehicle manuals**, with the exact manual page cited for every fact. Bengali and English questions are supported.
 
-## Stack
-- Frontend: Next.js (App Router) + TypeScript
-- Backend: Node.js + Express
-- Database: MongoDB (Mongoose)
+## Stack (single Next.js app)
 
-## Requirements
-- Node.js 20.9 or newer
-- npm
-- MongoDB Atlas account (we will configure this in a later step)
+Everything — UI and API — now lives in **`frontend/`** (Next.js 15 App Router + TypeScript). The old Express server in `backend/` is no longer used; see *Migrating from the Express backend* below.
+
+- Database: MongoDB (Mongoose) — Atlas recommended
+- PDF text: PDF.js, page by page; scanned pages → local **Tesseract OCR**
+- Retrieval (RAG): page-local chunks → **hybrid search** (BM25 keyword + exact part-number/fault-code match + semantic embeddings) fused with Reciprocal Rank Fusion, always **scoped to one vehicle**
+- Answers: Google Gemini (or any OpenAI-compatible API), streamed, with `[S1]` citations that open the PDF at the cited page
+- Accounts: Reader/Admin roles, server-side chat history, 👍/👎 feedback, daily question limits, admin Insights
+- Installable on phones as an app (PWA)
 
 ## Setup
 
-From this project directory:
+Requirements: Node.js 20.11+, npm, MongoDB connection string, optional Tesseract and OpenAI key.
 
 ```bash
-npm run install:all
-```
-
-Copy `backend/.env.example` to `backend/.env` and set `MONGODB_URI` to your MongoDB connection string. `FRONTEND_URL` configures the allowed browser origin for the API. Copy `frontend/.env.example` to `frontend/.env.local`; `NEXT_PUBLIC_API_URL` points the browser to the Express API and is read by Next.js at build time.
-
-Start both applications:
-
-```bash
+cd frontend
+npm install
+npm run setup     # creates .env.local: copies MONGODB_URI from backend/.env, asks for your Gemini key and checks it
 npm run dev
 ```
 
-Frontend: http://localhost:3000  
-Backend health check: http://localhost:5000/api/health
+Gemini key: https://aistudio.google.com/apikey → **Create API key**. On the free tier Google may use prompts and answers to improve its products — check that this is acceptable for your manuals.
 
-## Vehicle management (Milestone 1)
+Open http://localhost:3000 (chat) and http://localhost:3000/admin (admin). From the project root you can also run `npm run dev`.
 
-The home page manages vehicles using the Express API and MongoDB. The backend must have a reachable MongoDB connection before vehicle endpoints can be used; without it they return `503` instead of sample data.
+### Environment (`frontend/.env.local`)
 
-| Method | Endpoint | Description |
+| Variable | Purpose |
+| --- | --- |
+| `MONGODB_URI` | MongoDB connection string (required) |
+| `MONGODB_DNS_SERVERS` | Optional DNS servers for Atlas SRV lookups |
+| `AUTH_SECRET` | Signs login sessions (required in production; `npm run setup` generates it) |
+| `ADMIN_PASSWORD` | Optional emergency admin login. Without it, admin pages are open only in `npm run dev`; the **first registered account becomes Admin** |
+| `AI_PROVIDER`, `GEMINI_API_KEY` | Google Gemini (default when a Gemini key is set). Without any key, chat shows matching manual passages with page links |
+| `GEMINI_CHAT_MODEL`, `GEMINI_PLANNER_MODEL`, `GEMINI_EMBEDDING_MODEL` | Defaults `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-embedding-001` (`npm run setup` picks what your key can use) |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_CHAT_MODEL`, `OPENAI_EMBEDDING_MODEL`, `EMBEDDINGS=off` | Alternative: OpenAI or any OpenAI-compatible API (set `AI_PROVIDER=openai`) |
+| `VECTOR_SEARCH` | `auto` (Atlas `$vectorSearch`, falls back to in-app cosine), `atlas`, or `local` |
+| `TESSERACT_PATH`, `TESSDATA_PREFIX`, `TESSERACT_LANG` | OCR executable, language data, languages (e.g. `eng+ben`) |
+| `PUBLIC_ACCESS` | `open` (guests may ask, limited) or `login` (chat, search and PDF links need an account) |
+| `REGISTRATION` | `open`, `approval` (admin approves in Admin → Users) or `closed` |
+| `GUEST_DAILY_LIMIT`, `USER_DAILY_LIMIT` | Questions per day for guests (per IP) and accounts (defaults 10 / 100; per-user override in Admin → Users). Admins are unlimited |
+| `DOCUMENT_STORAGE_DIR` | Private PDF folder (default `frontend/private-storage`) |
+
+Windows Tesseract without admin rights: extract the [UB Mannheim build](https://github.com/UB-Mannheim/tesseract/wiki) to `%LOCALAPPDATA%\Programs\Tesseract-OCR`, put `eng`/`ben` `.traineddata` in `tessdata`, and set the two paths above.
+
+## How it works
+
+1. **Admin → Vehicles**: add each vehicle (name/model are also used to auto-detect the vehicle from a question).
+2. **Admin → Manuals**: upload a PDF. With "process after upload" ticked, extraction starts immediately; selectable text is read with PDF.js, low-text pages are OCR'd.
+3. When extraction finishes, the manual is **indexed automatically**: deterministic page-local chunks (each chunk is an exact substring of one page), identifier terms, and embeddings if a key is configured. A new index generation goes live only after it is complete (`activeIndexRevision`), so search never sees a half-built manual. Unchanged chunks reuse stored embeddings.
+4. **Chat** (`/`): pick a vehicle or let it be detected from the question. The server plans English search queries for Bengali questions, retrieves evidence for that vehicle only, and streams a cited answer. Click a citation to open the PDF page.
+5. **Admin → Knowledge Search**: inspect exactly which passages retrieval returns.
+6. **Accounts**: people register at `/register` (the first account becomes Admin). Signed-in users get history on every device and a higher daily limit; guests keep history in their browser.
+7. **Admin → Insights**: questions per day and per vehicle, satisfaction from 👍/👎, questions where no manual passage was found, and errors — fix the manual or index, then mark them reviewed.
+8. **Admin → Users**: approve, block, promote to Admin, and set per-user daily limits.
+
+Optional: on the dashboard, "Atlas Vector Search index তৈরি করুন" creates the `document_chunks_vector_v1` index on Atlas for faster semantic search. Without it, semantic search runs in-app.
+
+## API
+
+| Method | Endpoint | Access |
 | --- | --- | --- |
-| GET | `/api/vehicles` | List vehicles |
-| GET | `/api/vehicles/:id` | Get one vehicle |
-| POST | `/api/vehicles` | Create a vehicle |
-| PUT | `/api/vehicles/:id` | Update provided vehicle fields |
-| DELETE | `/api/vehicles/:id` | Delete a vehicle |
+| GET | `/api/health` | public |
+| GET / POST | `/api/vehicles` | GET public, POST admin |
+| GET / PUT / DELETE | `/api/vehicles/:id` | GET public, others admin (delete blocked while manuals exist → 409) |
+| POST | `/api/vehicles/:id/retrieval/search` | public; evidence-only, vehicle-scoped |
+| POST | `/api/chat` | public or signed-in (per `PUBLIC_ACCESS`), daily-limited; NDJSON stream (`meta`, `vehicle`, `sources`, `delta`, `done`, `saved`, `clarify`, `error`) |
+| GET / POST | `/api/documents` | admin (list / multipart upload, field `file`) |
+| GET / PUT / DELETE | `/api/documents/:id` | admin |
+| GET | `/api/documents/:id/file` | public (citations open `#page=N`) |
+| POST | `/api/documents/:id/process`, `/reprocess`, `/reindex` | admin |
+| GET | `/api/documents/:id/processing`, `/indexing`, `/pages?page=&limit=` | admin |
+| GET | `/api/admin/overview`; POST `/api/admin/vector-index` | admin |
+| POST | `/api/auth/register`, `/api/auth/login` (`{email,password}` or `{password}` for ADMIN_PASSWORD), `/api/auth/logout`; GET `/api/auth/session` | — |
+| GET / DELETE | `/api/conversations`, `/api/conversations/:id` | signed-in user (own history) |
+| POST | `/api/chat/feedback` `{messageId, rating: "up"\|"down"\|null, comment?}` | the person who asked |
+| GET / PATCH / DELETE | `/api/admin/users`, `/api/admin/users/:id` | admin |
+| GET | `/api/admin/insights?view=all\|down\|nosource\|errors`; PATCH/DELETE `/api/admin/questions/:id` | admin |
 
-Vehicle creation requires `name`, `manufacturer`, `model`, and integer `year`. `variant` and `description` are optional. Years must be between 1886 and next year; text fields have length limits. API responses use `{ success, message?, data? }`. Invalid input and IDs return `400`, missing records return `404`, and unavailable MongoDB returns `503`.
+Responses use `{ success, message?, data?, meta? }`.
 
-The Mongoose Vehicle schema uses `timestamps`, so `createdAt` and `updatedAt` are maintained automatically. Its vehicle identity fields and metadata can be referenced by future manual and chunk records without introducing unused models in this milestone.
-
-Start the backend and frontend with MongoDB configured:
+## Tests
 
 ```bash
-npm run dev
+cd frontend
+npm test        # Gemini provider (mock server: 429 retry, embeddings, planner, streaming), chunker, TSV parser, BM25, vehicle detection, session tokens, real scanned-PDF OCR (skipped if Tesseract is missing)
+npm run lint
+npx tsc --noEmit
+npm run build
 ```
 
-## PDF extraction and OCR (Milestone 3)
+## Migrating from the Express backend
 
-Documents stay in `backend/private-storage/documents`; processing reads them in place and does not publish or rewrite the uploaded PDF. PDF.js extracts selectable text one page at a time. Pages with fewer than 24 non-whitespace characters are rendered one at a time and passed to the local Tesseract OCR command. OCR is behind a small provider function so another provider can be substituted later. Per-page text, extraction method, OCR confidence, status, errors, document progress, and vehicle/document references are stored in MongoDB. A unique `(documentId, pageNumber)` index prevents duplicate page records.
+- `npm run setup` copies `MONGODB_URI` from `backend/.env` into `frontend/.env.local`; the same database and collections are used.
+- Stored PDFs were copied from `backend/private-storage/documents` to `frontend/private-storage/documents`, so existing manuals keep working.
+- Manuals processed before this change have no AI index yet: open **Admin → Manuals** and press **Index তৈরি** on each.
+- Once everything works, the `backend/` folder can be deleted.
 
-Install the backend packages with `npm --prefix backend install`. A Windows Tesseract setup does not need administrator access: extract the official [UB Mannheim Windows build](https://github.com/UB-Mannheim/tesseract/wiki) into a folder you own, such as `%LOCALAPPDATA%\Programs\Tesseract-OCR`, and put the required `.traineddata` files in its `tessdata` folder. This avoids Windows system directories.
+## Roadmap
 
-```powershell
-$env:TESSERACT_PATH = "$env:LOCALAPPDATA\Programs\Tesseract-OCR\tesseract.exe"
-$env:TESSDATA_PREFIX = "$env:LOCALAPPDATA\Programs\Tesseract-OCR\tessdata"
-$env:TESSERACT_LANG = "eng"
-```
-
-The default executable is `tesseract` from `PATH`, and the default language is `eng`. Add other installed languages to `TESSERACT_LANG` (for example `eng+ben`); each language needs its matching model in `tessdata`. Scanned pages fail with a clear page-level error if Tesseract or the requested language data is unavailable; selectable text pages do not require Tesseract. The API is `POST /api/documents/:id/process`, `POST /api/documents/:id/reprocess`, `GET /api/documents/:id/processing`, and paginated `GET /api/documents/:id/pages?page=1&limit=20`. The admin document cards poll status while processing is active.
-
-The backend integration suite does not start MongoDB. Start a local MongoDB server separately, then point the suite at a disposable database whose name contains `test`; the test harness drops that database before and after its run. If `TEST_MONGODB_URI` is unset, the MongoDB integration test is skipped. For the real scanned-PDF OCR integration test, also set `TESSERACT_PATH` (and `TESSDATA_PREFIX` if the models are outside Tesseract's default data directory). In PowerShell:
-
-```powershell
-$env:TEST_MONGODB_URI = "mongodb://127.0.0.1:27017/automotive_milestone3_test"
-npm --prefix backend test
-```
-
-## Development roadmap
-1. Project foundation and API connection (complete)
-2. MongoDB connection and Vehicle data model (complete)
-3. Vehicle management (complete); document management pending
-4. PDF text extraction and OCR pipeline (complete)
-5. Manual-grounded retrieval (RAG) with vehicle-level filtering
-6. AI chat with page-level citations
-7. Optional web research with clearly separated sources
-8. Usage limits, admin controls and subscription-ready architecture
-
-The AI must not mix manuals between vehicle models. Every indexed document chunk will carry vehicle/model and document metadata.
+1. ~~Foundation, MongoDB, vehicle management~~
+2. ~~PDF extraction and OCR~~
+3. ~~Manual-grounded retrieval (RAG) with vehicle isolation~~
+4. ~~AI chat with page-level citations~~
+5. ~~Reader accounts, server-side chat history, feedback, usage limits, insights, PWA~~
+6. Optional web research with clearly separated sources
+7. Payments / subscription plans on top of the per-user daily limits
